@@ -323,13 +323,16 @@ db.collection('company').doc('info').onSnapshot(s=>{if(s.exists)DATA.company=s.d
 // ── CONSTANTS ──────────────────────────────────────
 const MONTHS=['January','February','March','April','May','June','July','August','September','October','November','December'];
 const YEARS=()=>{const a=[];for(let y=new Date().getFullYear();y>=2023;y--)a.push(y);return a};
-const METHODS=['Cash','Card','Bank transfer','Voucher (settle later)','PayPal / Stripe'];
+const METHODS=['Cash','Card','Stripe','PayPal','Bank transfer','Voucher (settle later)'];
+// Options for a payment select: the current list, plus the ride's old value if it is no longer in it ("PayPal / Stripe")
+const methList=(sel,excl=[])=>[...METHODS.filter(m=>!excl.includes(m)),...(sel&&!METHODS.includes(sel)&&!excl.includes(sel)?[sel]:[])];
+const isOnlineM=m=>m==='PayPal / Stripe'||m==='PayPal'||m==='Stripe';
 const SOURCES=['Search engine (Google, Bing…)','Google Ad','AI assistant (ChatGPT, Gemini…)','Tripadvisor / Viator','Friends or family','Returning client','Other','Unknown'];
 const CHANNELS=['Website','Email','WhatsApp','Other'];
 const VEHICLES=['Business Sedan (1–3 pax)','Standard Minivan (up to 8 pax)','Business Minivan (up to 7 pax)'];
 const EXP_CATS=['Fuel','Motorway / Tolls','ZTL Ticket','Car wash','Insurance','Maintenance / Mechanic','Tyres','Parking','Accountant','Software / Subscriptions','Meals / Travel','Other'];
 const TABS={company:'Company Info',drivers:'Drivers',contacts:'Contacts',rides:'Rides',expenses:'Expenses',stats:'Statistics',statements:'Statements'};
-const METH_BADGE={Cash:'b-g',Card:'b-b','Bank transfer':'b-pu','Voucher (settle later)':'b-a','PayPal / Stripe':'b-te'};
+const METH_BADGE={Cash:'b-g',Card:'b-b','Bank transfer':'b-pu','Voucher (settle later)':'b-a','PayPal / Stripe':'b-te',Stripe:'b-te',PayPal:'b-te'};
 
 // ── HELPERS ────────────────────────────────────────
 const eu=n=>'€ '+Number(n||0).toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g,',');
@@ -344,7 +347,7 @@ const cN=id=>{if(id==='CT')return'Ciao Transfer';const c=DATA.contacts.find(x=>x
 const auN=id=>{const a=DATA.drivers.find(x=>x.id===id);return a?a.name:'—'};
 const bm=(m,short=false)=>{
   if(!m)return'';
-  const label=short?{Cash:'Cash',Card:'Card','Bank transfer':'Bank','Voucher (settle later)':'Voucher','PayPal / Stripe':'PayPal'}[m]||m:m;
+  const label=short?{Cash:'Cash',Card:'Card','Bank transfer':'Bank','Voucher (settle later)':'Voucher','PayPal / Stripe':'PayPal',Stripe:'Stripe',PayPal:'PayPal'}[m]||m:m;
   return`<span class="badge ${METH_BADGE[m]||'b-gr'}">${label}</span>`;
 };
 // Short abbreviation of a contact name: "Rome Limo Transfer" → "RLT", "Transfeero" → "TRA"
@@ -391,7 +394,7 @@ function rideEarned(r){
     if(+r.outsourced_cost>0) return +r.price - (+r.commission||0) - (+r.outsourced_cost||0);
     return 0;
   }
-  return +r.price - (+r.commission||0);
+  return +r.price - (+r.commission||0) - rideCashDiscount(r);
 }
 
 // Cash CT collected physically
@@ -432,6 +435,55 @@ function rideDepositMethod(r){return r.deposit_method||'Card';}
 function rideBalance(r){return (+r.price||0)-rideDeposit(r);}
 // What a partner should owe CT once it has collected the balance
 function expectedSegnata(r){return rideBalance(r)-(+r.sub_price||0);}
+// ── CASH DISCOUNT (Dec 2026) ──
+// Ride CT drives, balance paid in cash: the client may get a discount.
+// price stays the FULL price; cash_received is what the client actually handed over.
+// Discount = balance - cash_received. Empty cash_received = full balance paid, no discount.
+function rideCashReceived(r){return (r.cash_received===null||r.cash_received===undefined||r.cash_received==='')?null:+r.cash_received;}
+function rideCashDiscount(r){
+  if(!ctDroveIt(r)||r.method!=='Cash') return 0;
+  const cr=rideCashReceived(r); if(cr===null) return 0;
+  return Math.max(0,rideBalance(r)-cr);
+}
+// ── VAT (regime ordinario from 1 Jan 2027) ──
+// Prices are typed as the client pays them. VAT is shown ONLY in Statistics (never on a ride).
+// inc = VAT already inside money CT received; top = VAT an agency pays on top of the price.
+const VAT_START='2027-01-01', VAT_RATE=0.10;
+const vatIn=x=>x*VAT_RATE/(1+VAT_RATE);
+function vatMethods(){const m=DATA.company&&DATA.company.vat_methods;return Array.isArray(m)?m:['Card','Stripe','Bank transfer'];}
+// Contact VAT option: settlement (only invoice settlements, +10% on top) | included | on_top | agency_fee | none
+function contactVatMode(id){
+  if(!id||id==='CT') return 'included';
+  const c=DATA.contacts.find(x=>x.id===id); if(!c) return 'settlement';
+  return c.vat_mode||(c.always_invoice?'included':'settlement');
+}
+function contactFee(c,ym){const f=c&&c.fees;return (f&&f[ym]!==undefined&&f[ym]!==null&&f[ym]!=='')?+f[ym]:null;}
+function rideVatParts(r){
+  const o={inc:0,top:0};
+  if(!r.date||r.date<VAT_START) return o;
+  const vm=vatMethods(), dep=rideDeposit(r);
+  if(dep>0&&vm.includes(rideDepositMethod(r))) o.inc+=vatIn(dep);
+  const bal=rideBalance(r)-rideCashDiscount(r);
+  if(bal<=0) return o;
+  if(isVoucherM(r.method)){            // the agency pays CT later: its contact option decides
+    const mode=contactVatMode(r.client_id);
+    if(mode==='included'||mode==='agency_fee') o.inc+=vatIn(bal);
+    else if(mode==='on_top') o.top+=bal*VAT_RATE;
+    return o;
+  }
+  if(ctHoldsClientMoney(r)&&vm.includes(r.method)) o.inc+=vatIn(bal);
+  return o;
+}
+// Invoice settlements with partners (contact option "settlement"): +10% on top of the amount
+function settlementVat(p){
+  if(p.settle_method!=='invoice'||!p.date||p.date<VAT_START) return 0;
+  if(contactVatMode(p.contact_id)!=='settlement') return 0;
+  return (+p.amount||0)*VAT_RATE*(p.direction==='contact_to_ct'?1:-1);   // - = VAT you can deduct
+}
+// Agency fees (Daytrip, Welcome…) typed once a month in Statements
+function feeVatForMonth(ym){
+  return DATA.contacts.filter(c=>contactVatMode(c.id)==='agency_fee').reduce((s,c)=>s+vatIn(contactFee(c,ym)||0),0)*(ym>=VAT_START.slice(0,7)?1:0);
+}
 
 // Who physically holds the client's money for this ride?
 // Intermediate + non-voucher sub_method  => the sub-supplier collected it.
@@ -449,7 +501,7 @@ function rideSegnataInCash(r){
 function _netCollected(r){
   let out=0;
   if(!r.is_intermediate&&r.supplier_id==='CT'&&r.client_id!=='CT') out=+r.commission||0;
-  return rideBalance(r)-out;
+  return rideBalance(r)-out-rideCashDiscount(r);
 }
 function rideCashNet(r){
   let v=0;
@@ -459,8 +511,8 @@ function rideCashNet(r){
 }
 function ridePaypalNet(r){
   let v=0;
-  if(r.method==='PayPal / Stripe'&&ctHoldsClientMoney(r)) v+=_netCollected(r);
-  if(rideDeposit(r)>0&&rideDepositMethod(r)==='PayPal / Stripe') v+=rideDeposit(r);
+  if(isOnlineM(r.method)&&ctHoldsClientMoney(r)) v+=_netCollected(r);
+  if(rideDeposit(r)>0&&isOnlineM(rideDepositMethod(r))) v+=rideDeposit(r);
   return v;
 }
 function rideCardGross(r){
@@ -496,10 +548,10 @@ function rideInvoiceSettled(r){
 // Deposit and balance are judged separately: a card deposit is fatturato even
 // when the balance is paid in cash or collected by a partner.
 function _fattBalance(r){
-  const bal=rideBalance(r);
+  const bal=rideBalance(r)-rideCashDiscount(r);
   if(bal<=0) return 0;
   if(!ctHoldsClientMoney(r)&&!r.is_intermediate) return 0;
-  if(r.method==='Card'||r.method==='Bank transfer') return ctHoldsClientMoney(r)?bal:0;
+  if(r.method==='Card'||r.method==='Stripe'||r.method==='Bank transfer') return ctHoldsClientMoney(r)?bal:0;
   if(isVoucherM(r.method)){
     if(r.client_id&&r.client_id!=='CT'&&contactAlwaysInvoice(r.client_id)) return bal;
     return rideInvoiceSettled(r)?bal:0;
@@ -510,7 +562,7 @@ function _fattDeposit(r){
   const dep=rideDeposit(r);
   if(dep<=0) return 0;
   const m=rideDepositMethod(r);
-  if(m==='Card'||m==='Bank transfer') return dep;
+  if(m==='Card'||m==='Stripe'||m==='Bank transfer') return dep;
   return rideInvoiceSettled(r)?dep:0;
 }
 function rideFatturato(r){
@@ -521,8 +573,8 @@ function rideFatturato(r){
 }
 // Gross the client company paid CT (for the by-source chart)
 function rideGrossFromClient(r){
-  if(r.client_id==='CT') return r.supplier_id==='CT'?(+r.price||0):0;
-  return +r.price||0;
+  if(r.client_id==='CT') return r.supplier_id==='CT'?(+r.price||0)-rideCashDiscount(r):0;
+  return (+r.price||0)-rideCashDiscount(r);
 }
 function ctDroveIt(r){return r.supplier_id==='CT'&&!r.is_intermediate;}
 // ── CIAO TRANSFER OWN BOOKINGS (client = CT: site, email, WhatsApp) ──
@@ -531,11 +583,11 @@ function ctDroveIt(r){return r.supplier_id==='CT'&&!r.is_intermediate;}
 //   deposit  - deposit CT kept on a ride sent to a partner
 //   partner  - what is left of CT's earning on a partner ride (the segnata / margin)
 function ownBreakdown(rides){
-  const o={gross:0,grossCT:0,grossP:0,direct:0,deposit:0,partner:0,net:0,list:[]};
+  const o={gross:0,grossCT:0,grossP:0,direct:0,discount:0,deposit:0,partner:0,net:0,list:[]};
   rides.filter(r=>r.client_id==='CT').forEach(r=>{
     const price=+r.price||0, earned=rideEarned(r);
     o.gross+=price; o.net+=earned; o.list.push(r);
-    if(ctDroveIt(r)){o.grossCT+=price;o.direct+=earned;}
+    if(ctDroveIt(r)){const dis=rideCashDiscount(r);o.grossCT+=price;o.direct+=earned+dis;o.discount+=dis;}
     else{const dep=Math.min(rideDeposit(r),Math.max(earned,0));o.grossP+=price;o.deposit+=dep;o.partner+=earned-dep;}
   });
   return o;
@@ -762,11 +814,16 @@ function rCompany(){
 </div>
 <div class="fgroup mt8"><label class="fl">Address</label><input type="text" id="az-ind" value="${c.indirizzo||'Via Vigna del Piano 29, Riano (RM)'}"></div>
 <div class="fgroup mt8"><label class="fl">Internal notes</label><textarea id="az-note">${c.note||''}</textarea></div>
+<div class="sep"></div>
+<div class="fl" style="margin-bottom:6px">VAT 10% from 1 Jan 2027 — payment methods that carry VAT</div>
+<div style="display:flex;gap:14px;flex-wrap:wrap">${['Cash','Card','Stripe','PayPal','Bank transfer'].map(m=>`<label class="chk"><input type="checkbox" class="az-vatm" value="${m}" ${vatMethods().includes(m)?'checked':''}> ${m}</label>`).join('')}</div>
+<span class="mu fs11">Used only for the VAT estimate in Statistics. Agencies that pay later (voucher) follow the VAT option in their contact.</span>
 </div>`;
 }
 function saveCompany(){
   const obj={};
   ['nome','piva','tel','email','sito','licenza','indirizzo','note'].forEach(k=>{const e=document.getElementById('az-'+k);if(e)obj[k]=e.value});
+  obj.vat_methods=[...document.querySelectorAll('.az-vatm:checked')].map(e=>e.value);
   db.collection('company').doc('info').set(obj).then(()=>alert('Saved.')).catch(()=>alert('Error.'));
 }
 
@@ -838,6 +895,8 @@ function editContact(id){
 <label class="chk"><input type="checkbox" id="f-iscl" ${c.is_client?'checked':''}> <strong>Client</strong> — sends rides to Ciao Transfer</label>
 <label class="chk mt8"><input type="checkbox" id="f-issu" ${c.is_supplier?'checked':''}> <strong>Supplier</strong> — receives rides from Ciao Transfer</label>
 <label class="chk mt8"><input type="checkbox" id="f-alwinv" ${c.always_invoice?'checked':''}> <strong>Always settles by invoice</strong> — counts straight into Fatturato on the ride date</label>
+<div class="fgroup mt8"><label class="fl">VAT (from 1 Jan 2027)</label>
+<select id="f-vatmode">${[['settlement','Only when we settle by invoice (+10% on top) — partners like RLT'],['included','Included in what they pay me (e.g. Rolzo)'],['on_top','Added on top of what they pay me (e.g. Blacklane)'],['agency_fee','On what the client paid: I enter their monthly fee invoice (e.g. Daytrip, Welcome)'],['none','No VAT']].map(([v,l])=>`<option value="${v}"${(c.vat_mode||(c.always_invoice?'included':'settlement'))===v?' selected':''}>${l}</option>`).join('')}</select></div>
 <p class="mu fs12" style="margin-top:8px;padding:8px;background:#f8fafc;border-radius:6px">Example: <em>Welcome Pickups</em> = Client only. <em>Rome Limo Transfer</em> = Client + Supplier.</p>
 <div class="fgroup mt8"><label class="fl">Notes</label><textarea id="f-note">${c.note||''}</textarea></div>
 <div class="mf"><button class="btn btn-sec" onclick="closeM()">Cancel</button><button class="btn btn-pr" onclick="saveContact('${id||''}')">Save</button></div>`);
@@ -848,7 +907,8 @@ function saveContact(id){
   const is_supplier=document.getElementById('f-issu').checked;
   if(!is_client&&!is_supplier)return alert('Select at least one role.');
   const always_invoice=document.getElementById('f-alwinv').checked;
-  const obj={name,piva:g('f-piva'),tel:g('f-tel'),email:g('f-email'),note:g('f-note'),is_client,is_supplier,always_invoice,createdAt:DATA.contacts.find(x=>x.id===id)?.createdAt||Date.now()};
+  const old=DATA.contacts.find(x=>x.id===id)||{};
+  const obj={name,piva:g('f-piva'),tel:g('f-tel'),email:g('f-email'),note:g('f-note'),is_client,is_supplier,always_invoice,vat_mode:g('f-vatmode')||'settlement',fees:old.fees||{},createdAt:old.createdAt||Date.now()};
   (id?db.collection('contacts').doc(id):db.collection('contacts').doc()).set(obj).then(closeM).catch(()=>alert('Error.'));
 }
 
@@ -874,6 +934,7 @@ function rRides(){
       <svg width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg> List</button>
     <button class="btn btn-sm ${ridesView==='calendar'?'btn-pr':'btn-sec'}" onclick="ridesView='calendar';render()">
       <svg width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg> Calendar</button>
+    <button class="btn btn-sec btn-sm" onclick="exportMonth()" title="Excel file of this month for the commercialista">⬇ Month export</button>
     <button class="btn btn-pr btn-sm" onclick="editRide()">+ Add ride</button>
   </div>`;
 
@@ -987,7 +1048,7 @@ function openDayPanel(ds){
   const dateObj=new Date(ds+'T12:00:00');
   const label=dateObj.toLocaleDateString('en-GB',{weekday:'long',day:'numeric',month:'long',year:'numeric'});
   const totEarned=dayRides.reduce((s,r)=>s+rideEarned(r),0);
-  const METH_COLOR={Cash:'b-g',Card:'b-b','Bank transfer':'b-pu','Voucher (settle later)':'b-a','PayPal / Stripe':'b-te'};
+  const METH_COLOR={Cash:'b-g',Card:'b-b','Bank transfer':'b-pu','Voucher (settle later)':'b-a','PayPal / Stripe':'b-te',Stripe:'b-te',PayPal:'b-te'};
 
   let ridesHtml=dayRides.length===0
     ?`<div style="padding:20px 16px;color:var(--mu);font-size:13px">No rides on this day.</div>`
@@ -1048,7 +1109,10 @@ function editRide(id){
   const sOpts=`<option value="CT"${(!r.supplier_id||r.supplier_id==='CT')?' selected':''}>Ciao Transfer (we drive)</option>`
     +sortedSuppliers.map(c=>`<option value="${c.id}"${r.supplier_id===c.id?' selected':''}>${c.name}</option>`).join('');
   const ssOpts=sortedSuppliers.map(c=>`<option value="${c.id}"${r.sub_supplier_id===c.id?' selected':''}>${c.name}</option>`).join('');
-  const dOpts=DATA.drivers.map(a=>`<option value="${a.id}"${r.driver_id===a.id?' selected':''}>${a.name}</option>`).join('');
+  // New rides default to Daniel as driver; existing rides keep what they have
+  const defDrv=id?r.driver_id:((DATA.drivers.find(a=>/daniel/i.test(a.name||''))||DATA.drivers[0]||{}).id);
+  const dOpts=DATA.drivers.map(a=>`<option value="${a.id}"${defDrv===a.id?' selected':''}>${a.name}</option>`).join('');
+  _linkLast=null;
   const isI=r.is_intermediate||false;
   showM(`<div class="mh">${id?'Edit':'Add'} ride</div>
 
@@ -1073,8 +1137,13 @@ function editRide(id){
 <div class="fg">
   <div class="fgroup"><label class="fl">Date *</label><input type="date" id="f-date" value="${r.date||today()}" oninput="updSummary()"></div>
   <div class="fgroup"><label class="fl">Pickup time</label><input type="time" id="f-time" value="${r.pickup_time||''}"></div>
-  <div class="fgroup"><label class="fl">Price received (€) *</label><input type="number" id="f-price" min="0" step="0.01" value="${r.price||''}" placeholder="0.00" oninput="updSummary()"></div>
-  <div class="fgroup"><label class="fl">Payment method (from client)</label><select id="f-method" onchange="updSummary()">${METHODS.map(m=>`<option${r.method===m?' selected':''}>${m}</option>`).join('')}</select></div>
+  <div class="fgroup"><label class="fl">Price — full price (€) *</label><input type="number" id="f-price" min="0" step="0.01" value="${r.price||''}" placeholder="0.00" oninput="linkSub('price')"></div>
+  <div class="fgroup"><label class="fl">Payment method (from client)</label><select id="f-method" onchange="updSummary()">${methList(r.method).map(m=>`<option${r.method===m?' selected':''}>${m}</option>`).join('')}</select></div>
+  <div class="fgroup" id="cash-grp" style="display:none">
+    <label class="fl">Cash received from client (€)</label>
+    <input type="number" id="f-cash" min="0" step="0.01" value="${r.cash_received??''}" placeholder="full balance" oninput="updSummary()">
+    <span class="mu fs11" style="margin-top:2px">What the client handed over in cash. The cash discount is worked out by itself. Leave empty if they paid the full balance.</span>
+  </div>
   <div class="fgroup" id="comm-grp">
     <label class="fl">Commission to client (€)</label>
     <input type="number" id="f-comm" min="0" step="0.01" value="${r.commission||0}" placeholder="0.00" oninput="updSummary()">
@@ -1088,15 +1157,15 @@ function editRide(id){
 </div>
 
 <div style="background:#f0f9ff;border:1px solid #bae6fd;border-radius:8px;padding:11px;margin:11px 0">
-  <label class="chk"><input type="checkbox" id="f-hasdep" ${(+r.deposit>0)?'checked':''} onchange="updSummary()"> <strong>Deposit received</strong> — part of the price already paid to CT in advance</label>
+  <label class="chk"><input type="checkbox" id="f-hasdep" ${(+r.deposit>0)?'checked':''} onchange="linkSub('price')"> <strong>Deposit received</strong> — part of the price already paid to CT in advance</label>
   <div class="fg" id="dep-row" style="display:${(+r.deposit>0)?'grid':'none'};margin-top:9px">
     <div class="fgroup">
       <label class="fl">Deposit amount (€)</label>
-      <input type="number" id="f-dep" min="0" step="0.01" value="${r.deposit||''}" placeholder="0.00" oninput="updSummary()">
+      <input type="number" id="f-dep" min="0" step="0.01" value="${r.deposit||''}" placeholder="0.00" oninput="linkSub('price')">
     </div>
     <div class="fgroup">
       <label class="fl">Deposit payment method</label>
-      <select id="f-dep-method" onchange="updSummary()">${METHODS.filter(m=>m!=='Voucher (settle later)').map(m=>`<option${(r.deposit_method||'Card')===m?' selected':''}>${m}</option>`).join('')}</select>
+      <select id="f-dep-method" onchange="updSummary()">${methList(r.deposit_method||'Card',['Voucher (settle later)']).map(m=>`<option${(r.deposit_method||'Card')===m?' selected':''}>${m}</option>`).join('')}</select>
     </div>
     <div class="fgroup" style="grid-column:1/-1">
       <span class="mu fs11">Price received stays the FULL price. The deposit is always CT money; the balance is what is collected at the ride, by CT or by the partner.</span>
@@ -1113,28 +1182,29 @@ function editRide(id){
         <select id="f-ss" onchange="updSummary()"><option value="">— select —</option>${ssOpts}</select>
       </div>
       <div class="fgroup">
-        <label class="fl">Price paid to sub-supplier (€)</label>
-        <input type="number" id="f-sub-price" min="0" step="0.01" value="${r.sub_price||''}" placeholder="0.00" oninput="updSummary()">
+        <label class="fl">Supplier's part (€)</label>
+        <input type="number" id="f-sub-price" min="0" step="0.01" value="${r.sub_price||''}" placeholder="0.00" oninput="linkSub('sub')">
       </div>
       <div class="fgroup">
         <label class="fl">Payment to sub-supplier</label>
-        <select id="f-sub-method" onchange="updSummary()">${METHODS.map(m=>`<option${r.sub_method===m?' selected':''}>${m}</option>`).join('')}</select>
+        <select id="f-sub-method" onchange="updSummary()">${methList(r.sub_method).map(m=>`<option${r.sub_method===m?' selected':''}>${m}</option>`).join('')}</select>
       </div>
       <div class="fgroup" id="sub-comm-grp">
         <label class="fl">Commission sub-supplier owes CT (€)</label>
-        <input type="number" id="f-sub-comm" min="0" step="0.01" value="${r.sub_commission||0}" placeholder="0.00" oninput="updSummary()">
+        <input type="number" id="f-sub-comm" min="0" step="0.01" value="${r.sub_commission||0}" placeholder="0.00" oninput="linkSub('comm')">
       </div>
+      <div class="fgroup" id="link-hint" style="grid-column:1/-1"><span class="mu fs11">Type the supplier's part OR the commission: the other one fills in by itself (price − deposit − one = the other).</span></div>
     </div>
   </div>
 </div>
 
 <div class="fg" id="src-row" style="display:${r.client_id==='CT'?'grid':'none'};background:#f0fdf4;border:1px solid #bbf7d0;border-radius:8px;padding:11px;margin:11px 0">
   <div class="fgroup">
-    <label class="fl">How did the client find us?</label>
+    <label class="fl">How did the client find us? *</label>
     <select id="f-source"><option value="">— not set —</option>${SOURCES.map(x=>`<option${r.source===x?' selected':''}>${x}</option>`).join('')}</select>
   </div>
   <div class="fgroup">
-    <label class="fl">Booked via</label>
+    <label class="fl">Booked via *</label>
     <select id="f-channel"><option value="">— not set —</option>${CHANNELS.map(x=>`<option${r.channel===x?' selected':''}>${x}</option>`).join('')}</select>
   </div>
   <div class="fgroup" style="grid-column:1/-1"><span class="mu fs11">Website bookings: copy the answer from the booking record ("How did you hear about us?").</span></div>
@@ -1145,8 +1215,7 @@ function editRide(id){
 <div class="fg">
   <div class="fgroup"><label class="fl">From</label><input type="text" id="f-da" value="${r.da||''}" placeholder="e.g. FCO Terminal 3"></div>
   <div class="fgroup"><label class="fl">To</label><input type="text" id="f-a" value="${r.a||''}" placeholder="e.g. Hotel Eden, Rome"></div>
-  <div class="fgroup"><label class="fl">Vehicle</label><select id="f-veh">${VEHICLES.map(v=>`<option${r.vehicle===v?' selected':''}>${v}</option>`).join('')}</select></div>
-  <div class="fgroup"><label class="fl">Driver</label><select id="f-drv"><option value="">—</option>${dOpts}</select></div>
+  <div class="fgroup"><label class="fl">Driver *</label><select id="f-drv"><option value="">—</option>${dOpts}</select></div>
 </div>
 <div class="fg mt8">
   <div class="fgroup"><label class="fl">Passenger name</label><input type="text" id="f-pax" value="${r.passenger||''}"></div>
@@ -1164,6 +1233,23 @@ function editRide(id){
   <div class="fgroup"><label class="fl">Notes</label><input type="text" id="f-note" value="${r.note||''}"></div>
 </div>
 <div class="mf"><button class="btn btn-sec" onclick="closeM()">Cancel</button><button class="btn btn-pr" onclick="saveRide('${id||''}')">Save ride</button></div>`,true);
+  updSummary();
+}
+
+// ── LINKED FIELDS (Dec 2026): supplier's part <-> commission ──
+// Only reacts to what the user types, never on opening a ride, so old rides keep their numbers.
+let _linkLast=null;
+function linkSub(src){
+  const isI=document.getElementById('f-inter')?.checked||false;
+  const subV=g('f-sub-method')==='Voucher (settle later)';
+  if(isI&&!subV){
+    const price=parseFloat(g('f-price'))||0;
+    const dep=document.getElementById('f-hasdep')?.checked?(parseFloat(g('f-dep'))||0):0;
+    const bal=price-dep, r2=x=>Math.round(x*100)/100;
+    if(src==='price') src=_linkLast;
+    if(src==='comm'){_linkLast='comm';const c=parseFloat(g('f-sub-comm'));if(!isNaN(c)&&price>0)document.getElementById('f-sub-price').value=r2(Math.max(bal-c,0));}
+    else if(src==='sub'){_linkLast='sub';const s=parseFloat(g('f-sub-price'));if(!isNaN(s)&&price>0)document.getElementById('f-sub-comm').value=r2(Math.max(bal-s,0));}
+  }
   updSummary();
 }
 
@@ -1198,6 +1284,15 @@ function updSummary(){
   // Show outsourced cost field when supplier is not CT and not intermediate
   const outCostGrp=document.getElementById('outsource-cost-grp');
   if(outCostGrp)outCostGrp.style.display=(!isI&&sid!=='CT')?'flex':'none';
+  // Cash received: only on rides we drive, paid in cash
+  const weDrive=!isI&&sid==='CT';
+  const cashGrp=document.getElementById('cash-grp');
+  if(cashGrp)cashGrp.style.display=(weDrive&&method==='Cash')?'flex':'none';
+  const lh=document.getElementById('link-hint');
+  if(lh)lh.style.display=isSubV?'none':'block';
+  const cashRaw=g('f-cash');
+  const cashRec=(weDrive&&method==='Cash'&&cashRaw!=='')?parseFloat(cashRaw):NaN;
+  const cashDisc=isNaN(cashRec)?0:Math.max(0,price-dep-cashRec);
   if(!el)return;
   if(!price){el.style.display='none';return;}
   const cn=cid==='CT'?'Ciao Transfer':cN(cid);
@@ -1205,7 +1300,7 @@ function updSummary(){
   let earned=0;
   const outsourcedCost=parseFloat(document.getElementById('f-outsourced-cost')?.value)||0;
   if(isI) earned=price-(isV?0:comm)-subPrice;
-  else if(sid==='CT') earned=price-(isV?0:comm);
+  else if(sid==='CT') earned=price-(isV?0:comm)-cashDisc;
   else if(outsourcedCost>0) earned=price-(isV?0:comm)-outsourcedCost;
   let rows=`<div class="sr"><span>Client</span><span class="badge b-b">${cn}</span></div>`;
   rows+=`<div class="sr"><span>${isI?'Sub-supplier (actual driver)':'Supplier'}</span><span class="badge b-pu">${sn}</span></div>`;
@@ -1213,6 +1308,13 @@ function updSummary(){
   if(dep>0){
     rows+=`<div class="sr"><span>Deposit already received by CT</span><span class="tok fw6">${eu(dep)} · ${depMethod}</span></div>`;
     rows+=`<div class="sr"><span>Balance collected at the ride</span><span class="fw6">${eu(price-dep)}</span></div>`;
+  }
+  if(weDrive&&!isV){
+    const atRide=isNaN(cashRec)?price-dep:cashRec;
+    const parts=(dep>0?`${eu(dep)} ${depMethod} + `:'')+`${eu(atRide)} ${method}`;
+    rows+=`<div class="sr"><span>Paid by the client</span><span class="fw6">${parts} = ${eu(dep+atRide)}</span></div>`;
+    if(cashDisc>0)rows+=`<div class="sr"><span>Cash discount</span><span class="twarn fw6">− ${eu(cashDisc)}</span></div>`;
+    if(!isNaN(cashRec)&&cashRec>price-dep+0.005)rows+=`<div class="sr" style="background:#fff7ed;border-radius:6px;padding:6px 8px"><span class="twarn fs12">⚠ Cash received is more than the balance (${eu(price-dep)}). Check the price or the deposit.</span><span></span></div>`;
   }
   if(!isV&&comm>0)rows+=`<div class="sr"><span>Commission owed to ${cn}</span><span class="twarn fw6">− ${eu(comm)}</span></div>`;
   if(isV)rows+=`<div class="sr"><span>Client payment</span><span class="badge b-a">Voucher — bank transfer</span></div>`;
@@ -1296,6 +1398,9 @@ function saveRide(id){
   if(!client_id)return alert('Client is required.');
   if(isI&&!g('f-ss'))return alert('Sub-supplier is required for intermediate rides.');
   if(!isI&&!supplier_id)return alert('Supplier is required.');
+  if(!isI&&supplier_id==='CT'&&!g('f-drv'))return alert('Please choose the driver.');
+  if(!id&&client_id==='CT'&&(!g('f-source')||!g('f-channel')))return alert('Please fill in "How did the client find us?" and "Booked via" (choose Unknown / Other if you don\'t know).');
+  const weDrive=!isI&&supplier_id==='CT', methodV=document.getElementById('f-method').value;
   const obj={date, price:+price, client_id,
     supplier_id:isI?'CT':supplier_id,
     is_intermediate:isI,
@@ -1308,7 +1413,8 @@ function saveRide(id){
     sub_method:isI?(document.getElementById('f-sub-method')?.value||null):null,
     sub_commission:isI?(+(document.getElementById('f-sub-comm')?.value)||0):null,
     da:g('f-da'), a:g('f-a'),
-    vehicle:document.getElementById('f-veh').value,
+    vehicle:(DATA.rides.find(x=>x.id===id)?.vehicle)||'Business Minivan (up to 7 pax)',
+    cash_received:(weDrive&&methodV==='Cash'&&g('f-cash')!=='')?+g('f-cash'):null,
     driver_id:document.getElementById('f-drv').value||null,
     passenger:g('f-pax'), note:g('f-note'),
     deposit:(document.getElementById('f-hasdep')?.checked?(+(document.getElementById('f-dep')?.value)||0):0),
@@ -1479,10 +1585,28 @@ function rStats(){
   const bookings=uniqueBookings(rides);
   const nCT=bookings.filter(ctDroveIt).length, nPartner=bookings.length-nCT;
   const nMerged=rides.length-bookings.length;
-  const CEIL=85000, fattYear=DATA.rides.filter(r=>(r.date||'').slice(0,4)===String(new Date().getFullYear())).reduce((s,r)=>s+rideFatturato(r),0);
+  const CEIL=85000, fattYear=DATA.rides.filter(r=>(r.date||'').slice(0,4)===String(sToY)).reduce((s,r)=>s+rideFatturato(r),0);
   const ceilPct=Math.min(Math.round(fattYear/CEIL*100),100);
   const totExp=exps.reduce((s,x)=>s+ +x.amount,0);
-  const netProfit=totEarned-totExp;
+  // ── VAT (from 1 Jan 2027) ──
+  const statMonths=[];for(let v=sFromY*12+sFromM;v<=sToY*12+sToM;v++)statMonths.push(`${Math.floor(v/12)}-${String(v%12+1).padStart(2,'0')}`);
+  const VP=rides.reduce((o,r)=>{const p=rideVatParts(r);o.inc+=p.inc;o.top+=p.top;return o},{inc:0,top:0});
+  const feeRows=DATA.contacts.filter(c=>contactVatMode(c.id)==='agency_fee').map(c=>{
+    const rr=rides.filter(r=>r.client_id===c.id&&r.date>=VAT_START);
+    const months=statMonths.filter(m=>m>=VAT_START.slice(0,7)&&rr.some(r=>r.date.slice(0,7)===m));
+    const got=rr.reduce((s,r)=>s+(+r.price||0),0);
+    const fee=months.reduce((s,m)=>s+(contactFee(c,m)||0),0);
+    const missing=months.filter(m=>contactFee(c,m)===null);
+    return {name:c.name,got,fee,missing,n:rr.length};
+  }).filter(x=>x.n>0);
+  const vatFees=feeRows.reduce((s,x)=>s+vatIn(x.fee),0);
+  const setP=DATA.payments.filter(p=>inStat(p.date));
+  const vatSetIn=setP.reduce((s,p)=>{const v=settlementVat(p);return s+(v>0?v:0)},0);
+  const vatSetDed=setP.reduce((s,p)=>{const v=settlementVat(p);return s+(v<0?-v:0)},0);
+  const vatCollected=VP.inc+VP.top+vatFees+vatSetIn, vatToPay=vatCollected-vatSetDed;
+  const totEarnedNet=totEarned-VP.inc-vatFees;     // earnings without the VAT that goes to the State
+  const showVat=sToY*12+sToM>=+VAT_START.slice(0,4)*12;
+  const netProfit=totEarnedNet-totExp;
   // Ciao Transfer own bookings
   const OB=ownBreakdown(rides);
   const obBook=uniqueBookings(OB.list);
@@ -1502,11 +1626,48 @@ function rStats(){
   rides.forEach(r=>{const v=rideEarned(r);if(v){const k=cN(r.client_id);byEarn[k]=(byEarn[k]||0)+v;}});
   // By method
   const byMeth={};
-  rides.filter(r=>r.supplier_id==='CT'&&r.method!=='Voucher (settle later)').forEach(r=>{byMeth[r.method]=(byMeth[r.method]||0)+ +r.price;});
+  rides.filter(r=>r.supplier_id==='CT'&&r.method!=='Voucher (settle later)').forEach(r=>{byMeth[r.method]=(byMeth[r.method]||0)+ +r.price-rideCashDiscount(r);});
   if(totVoucher>0)byMeth['Voucher (pending)']=(byMeth['Voucher (pending)']||0)+totVoucher;
   // By expense category
   const byExp={};
   exps.forEach(s=>{byExp[s.cat]=(byExp[s.cat]||0)+ +s.amount});
+  // ── Own bookings: averages, partners' share, how clients paid (Dec 2026) ──
+  const avgG=obBook.length?OB.gross/obBook.length:0, avgN=obBook.length?OB.net/obBook.length:0;
+  const keptByPartners=OB.grossP-OB.deposit-OB.partner;
+  const obCash=OB.list.reduce((s,r)=>s+rideCashNet(r)+rideSegnataReceivedCash(r),0);
+  const obCard=OB.list.reduce((s,r)=>s+rideCardGross(r)+ridePaypalNet(r),0);
+  const obVou=OB.list.reduce((s,r)=>s+rideVoucherNet(r),0);
+  // ── Profit after expenses ──
+  const RUN_CATS=['Fuel','Motorway / Tolls','ZTL Ticket','Car wash','Parking','Meals / Travel'];
+  const expRun=exps.filter(x=>RUN_CATS.includes(x.cat)).reduce((s,x)=>s+ +x.amount,0);
+  const expFix=totExp-expRun;
+  const marginPct=totEarnedNet?netProfit/totEarnedNet*100:0;
+  const perRide=nCT?totExp/nCT:0;
+  // ── Drivers ──
+  const nMonths=Math.max((sToY*12+sToM)-(sFromY*12+sFromM)+1,1);
+  const drv={};
+  rides.filter(ctDroveIt).forEach(r=>{const k=r.driver_id||'_none';if(!drv[k])drv[k]={recs:[],earned:0,cash:0};drv[k].recs.push(r);drv[k].earned+=rideEarned(r)-rideVatParts(r).inc;drv[k].cash+=rideCashNet(r);});
+  const drvList=Object.entries(drv).map(([k,v])=>({name:k==='_none'?'No driver set':auN(k),none:k==='_none',n:uniqueBookings(v.recs).length,earned:v.earned,cash:v.cash})).sort((a,b)=>b.earned-a.earned);
+  const drvRows=drvList.map(d=>`<tr${d.none?' style="color:var(--mu)"':''}><td class="fw6">${d.name}</td><td>${d.n}</td><td>${(d.n/nMonths).toFixed(1)}</td><td class="fw6 tok">${eu(d.earned)}</td><td>${eu(d.n?d.earned/d.n:0)}</td><td>${eu(d.cash)}</td></tr>`).join('');
+  // ── Month by month vs last year ──
+  const Y=sToY, nowD=new Date(), lastM=(Y===nowD.getFullYear())?nowD.getMonth():(Y>nowD.getFullYear()?sToM:11);
+  const ym=(y,m)=>`${y}-${String(m+1).padStart(2,'0')}`;
+  const mby=[];
+  for(let m=0;m<=lastM;m++){
+    const cur=DATA.rides.filter(r=>(r.date||'').slice(0,7)===ym(Y,m));
+    const prv=DATA.rides.filter(r=>(r.date||'').slice(0,7)===ym(Y-1,m));
+    const ex=DATA.expenses.filter(e=>(e.date||'').slice(0,7)===ym(Y,m)).reduce((s,e)=>s+ +e.amount,0);
+    const exVat=(list,y)=>list.reduce((s,r)=>s+rideEarned(r)-rideVatParts(r).inc,0)-feeVatForMonth(ym(y,m));
+    const earned=exVat(cur,Y), pEarned=exVat(prv,Y-1);
+    const vat=cur.reduce((s,r)=>{const p=rideVatParts(r);return s+p.inc+p.top},0)+feeVatForMonth(ym(Y,m))
+      +DATA.payments.filter(p=>(p.date||'').slice(0,7)===ym(Y,m)).reduce((s,p)=>s+settlementVat(p),0);
+    mby.push({m,b:uniqueBookings(cur).length,pb:uniqueBookings(prv).length,earned,ex,profit:earned-ex,pEarned,vat});
+  }
+  const tot=k=>mby.reduce((s,x)=>s+x[k],0);
+  const chg=(a,b)=>b?`<span class="${a>=b?'tok':'terr'} fw6">${a>=b?'+':''}${((a-b)/b*100).toFixed(0)}%</span>`:'<span class="mu">—</span>';
+  const mbyRows=mby.map(x=>`<tr><td class="fw6">${MONTHS[x.m].slice(0,3)}</td><td>${x.b} <span class="mu fs11">(${x.pb})</span></td><td class="fw6 tok">${eu(x.earned)}</td><td class="terr">${eu(x.ex)}</td><td class="fw6 ${x.profit>=0?'tok':'terr'}">${eu(x.profit)}</td><td class="mu">${eu(x.pEarned)}</td><td>${chg(x.earned,x.pEarned)}</td>${Y>=+VAT_START.slice(0,4)?`<td class="twarn">${x.vat?eu(x.vat):'—'}</td>`:''}</tr>`+((x.m%3===2&&Y>=+VAT_START.slice(0,4))?`<tr style="background:#fffbeb"><td colspan="7" class="mu fs12" style="text-align:right">VAT to pay Q${(x.m+1)/3} (estimate)</td><td class="fw6 twarn">${eu(mby.filter(z=>Math.floor(z.m/3)===Math.floor(x.m/3)).reduce((s,z)=>s+z.vat,0))}</td></tr>`:'')).join('')
+    +`<tr style="border-top:2px solid var(--bd)"><td class="fw6">Total</td><td class="fw6">${tot('b')} <span class="mu fs11">(${tot('pb')})</span></td><td class="fw6 tok">${eu(tot('earned'))}</td><td class="fw6 terr">${eu(tot('ex'))}</td><td class="fw6">${eu(tot('profit'))}</td><td class="fw6 mu">${eu(tot('pEarned'))}</td><td>${chg(tot('earned'),tot('pEarned'))}</td>${Y>=+VAT_START.slice(0,4)?`<td class="fw6 twarn">${tot('vat')?eu(tot('vat')):'—'}</td>`:''}</tr>`;
+
   // Monthly
   const monthly=[];
   for(let i=11;i>=0;i--){
@@ -1528,6 +1689,42 @@ function rStats(){
   <div class="sc g"><div class="sc-lbl">Total earned ${mn}</div><div class="sc-val">${eu(totEarned)}</div><div class="sc-sub">${bookings.length} bookings · ${nCT} driven by CT · ${nPartner} by partners${nMerged>0?` · ${nMerged} part payment${nMerged>1?'s':''} merged`:''}</div></div>
   <div class="sc r"><div class="sc-lbl">Expenses ${mn}</div><div class="sc-val">${eu(totExp)}</div></div>
   <div class="sc ${netProfit>=0?'g':'r'}"><div class="sc-lbl">Net profit</div><div class="sc-val">${eu(netProfit)}</div></div>
+</div>
+
+<div class="two">
+  <div class="card">
+    <div class="ch"><span class="ct">Profit after expenses — ${mn}</span></div>
+    <div class="info-row"><span class="fw6">Net earned (all rides)${showVat?' excl. VAT':''}</span><span class="fw6 tok">${eu(totEarnedNet)}</span></div>
+    ${totEarned-totEarnedNet>0.005?`<div class="info-row" style="padding-left:18px"><span class="mu fs11">VAT inside your earnings, not yours (${eu(totEarned)} incl. VAT)</span><span class="fs11 mu">${eu(totEarned-totEarnedNet)}</span></div>`:''}
+    <div class="info-row" style="padding-left:18px"><span class="mu fs12">− running costs (fuel, tolls, parking, car wash, ZTL, meals)</span><span class="fs12 fw6 terr">− ${eu(expRun)}</span></div>
+    <div class="info-row"><span class="fw6">Gross margin</span><span class="fw6">${eu(totEarnedNet-expRun)}</span></div>
+    <div class="info-row" style="padding-left:18px"><span class="mu fs12">− fixed costs (insurance, mechanic, tyres, accountant, software, other)</span><span class="fs12 fw6 terr">− ${eu(expFix)}</span></div>
+    <div class="info-row" style="border-top:2px solid var(--bd);margin-top:4px;padding-top:10px"><span class="fw6">Profit</span><span class="fw6 ${netProfit>=0?'tok':'terr'}" style="font-size:15px">${eu(netProfit)} · ${marginPct.toFixed(1)}%</span></div>
+    <div class="info-row"><span class="mu fs12">expenses per ride we drove (${nCT})</span><span class="fs12 fw6">${eu(perRide)}</span></div>
+    <div class="mu" style="font-size:11px;padding:6px 0 0">Profit % = profit ÷ net earned. Commissions paid to partners are already taken off net earned, so they are not counted again here.</div>
+  </div>
+  <div class="card">
+    <div class="ch"><span class="ct">Drivers — ${mn}</span></div>
+    ${drvRows?`<div class="tw"><table><thead><tr><th>Driver</th><th>Rides</th><th>Per month</th><th>Net income${showVat?' excl. VAT':''}</th><th>Avg / ride</th><th>Cash collected</th></tr></thead><tbody>${drvRows}</tbody></table></div>`:'<p class="mu fs12">No rides driven in this period</p>'}
+    <div class="mu" style="font-size:11px;padding:6px 0 0">Rides we drive ourselves (all clients, agencies included). Cash collected = cash the driver took from clients, net of any cash discount.</div>
+  </div>
+</div>
+
+${showVat?`<div class="card">
+  <div class="ch"><span class="ct">VAT (IVA 10%) — ${mn}</span></div>
+  <div class="info-row"><span>VAT on rides paid by ${vatMethods().join(', ')||'—'} and by agencies</span><span class="fw6 twarn">${eu(VP.inc+VP.top)}</span></div>
+  ${feeRows.length?`<div class="info-row"><span>VAT on agency fees (part of what the clients paid)</span><span class="fw6 twarn">${eu(vatFees)}</span></div>`:''}
+  <div class="info-row"><span>VAT on your invoices to partners (+10%)</span><span class="fw6 twarn">${eu(vatSetIn)}</span></div>
+  <div class="info-row"><span>− VAT on partners' invoices to you (deductible)</span><span class="fw6 tok">− ${eu(vatSetDed)}</span></div>
+  <div class="info-row" style="border-top:2px solid var(--bd);margin-top:4px;padding-top:10px"><span class="fw6">VAT to pay (estimate)</span><span class="fw6 twarn" style="font-size:15px">${eu(vatToPay)}</span></div>
+  ${feeRows.length?`<div class="tw" style="margin-top:10px"><table><thead><tr><th>Agency</th><th>You received</th><th>Kept by agency</th><th>Clients paid</th><th>VAT inside</th></tr></thead><tbody>${feeRows.map(x=>`<tr><td class="fw6">${x.name}</td><td>${eu(x.got)}</td><td>${eu(x.fee)}</td><td class="fw6">${eu(x.got+x.fee)}</td><td class="twarn">${eu(vatIn(x.got+x.fee))}</td></tr>${x.missing.length?`<tr><td colspan="5" class="terr fs12">⚠ ${x.name}: fee not entered yet for ${x.missing.map(m=>MONTHS[+m.slice(5,7)-1]+' '+m.slice(0,4)).join(', ')} (Statements → ${x.name})</td></tr>`:''}`).join('')}</tbody></table></div>`:''}
+  <div class="mu" style="font-size:11px;padding:6px 0 0">Rides from 1 Jan 2027 only. VAT on expenses (fuel, mechanic…) is not included, so your commercialista's figure will differ. Payment methods with VAT are set in Company Info; each agency's VAT option is in Contacts.</div>
+</div>`:''}
+
+<div class="card">
+  <div class="ch"><span class="ct">Month by month — ${Y} compared with ${Y-1}</span></div>
+  <div class="tw"><table><thead><tr><th>Month</th><th>Bookings <span class="mu">(${Y-1})</span></th><th>Net earned</th><th>Expenses</th><th>Profit</th><th>Net earned ${Y-1}</th><th>Change</th>${Y>=+VAT_START.slice(0,4)?'<th>VAT to pay</th>':''}</tr></thead><tbody>${mbyRows}</tbody></table></div>
+  <div class="mu" style="font-size:11px;padding:6px 0 0">Whole calendar months of ${Y} (the year of the "To" month), all rides. Change compares net earned with the same month of ${Y-1}. From 2027 net earned and profit are without VAT.</div>
 </div>
 
 <div class="two">
@@ -1556,11 +1753,19 @@ function rStats(){
     <div class="info-row"><span class="fw6">Total booked (gross)</span><span class="fw6 tpr" style="font-size:15px">${eu(OB.gross)}</span></div>
     <div class="info-row" style="padding-left:18px"><span class="mu fs12">operated by CT · ${obCT} booking${obCT===1?'':'s'}</span><span class="fs12 fw6">${eu(OB.grossCT)}</span></div>
     <div class="info-row" style="padding-left:18px"><span class="mu fs12">sent to partners · ${obP} booking${obP===1?'':'s'}</span><span class="fs12 fw6">${eu(OB.grossP)}</span></div>
+    <div class="info-row" style="padding-left:36px"><span class="mu fs11">of which kept by the partners</span><span class="fs11 fw6 mu">${eu(keptByPartners)}</span></div>
+    <div class="info-row"><span class="mu fs12">average per booking</span><span class="fs12 fw6">${eu(avgG)} booked · <span class="tok">${eu(avgN)} net</span></span></div>
     <div class="info-row" style="border-top:2px solid var(--bd);margin-top:4px;padding-top:10px"><span class="fw6">Net income</span><span class="fw6 tok" style="font-size:15px">${eu(OB.net)}</span></div>
-    <div class="info-row" style="padding-left:18px"><span class="mu fs12">direct income (rides CT operates)</span><span class="fs12 fw6 tok">${eu(OB.direct)}</span></div>
+    <div class="info-row" style="padding-left:18px"><span class="mu fs12">direct income (rides CT operates, full price)</span><span class="fs12 fw6 tok">${eu(OB.direct)}</span></div>
+    <div class="info-row" style="padding-left:18px"><span class="mu fs12">− cash discounts given</span><span class="fs12 fw6 terr">− ${eu(OB.discount)}</span></div>
     <div class="info-row" style="padding-left:18px"><span class="mu fs12">commissions owed by partners</span><span class="fs12 fw6 tok">${eu(OB.partner)}</span></div>
     <div class="info-row" style="padding-left:18px"><span class="mu fs12">deposits kept on partner rides</span><span class="fs12 fw6 tok">${eu(OB.deposit)}</span></div>
-    <div class="mu" style="font-size:11px;padding:6px 0 0">Own bookings only (site, email, WhatsApp). Net income is the same "Ciao Transfer" figure as in Share of earnings.</div>
+    ${(()=>{const v=OB.list.reduce((s,r)=>s+rideVatParts(r).inc,0);return v>0.005?`<div class="info-row" style="padding-left:18px"><span class="mu fs12">of which VAT (goes to the State)</span><span class="fs12 fw6 twarn">${eu(v)}</span></div><div class="info-row" style="padding-left:18px"><span class="mu fs12 fw6">net income excl. VAT</span><span class="fs12 fw6 tok">${eu(OB.net-v)}</span></div>`:''})()}
+    <div class="info-row" style="border-top:2px solid var(--bd);margin-top:4px;padding-top:10px"><span class="fw6">How clients paid you</span><span></span></div>
+    <div class="info-row" style="padding-left:18px"><span class="mu fs12">cash (incl. commissions partners pay you in cash)</span><span class="fs12 fw6 tok">${eu(obCash)}</span></div>
+    <div class="info-row" style="padding-left:18px"><span class="mu fs12">card + PayPal / Stripe</span><span class="fs12 fw6 tpr">${eu(obCard)}</span></div>
+    ${obVou?`<div class="info-row" style="padding-left:18px"><span class="mu fs12">voucher / bank transfer</span><span class="fs12 fw6 twarn">${eu(obVou)}</span></div>`:''}
+    <div class="mu" style="font-size:11px;padding:6px 0 0">Own bookings only (site, email, WhatsApp). Net income is the same "Ciao Transfer" figure as in Share of earnings. On older rides the price is what the client paid; from Dec 2026 it is the full price and the cash discount is shown on its own line.</div>
   </div>
   <div class="card">
     <div class="ch"><span class="ct">Where Ciao Transfer bookings came from — ${mn}</span></div>
@@ -1582,10 +1787,10 @@ function rStats(){
   <div class="info-row"><span>Card payments (gross)</span><span class="fw6 tpr">${eu(rides.reduce((s,r)=>s+(r.method==='Card'?rideFatturato(r):0),0))}</span></div>
   <div class="info-row"><span>Invoiced agencies &amp; invoice-settled rides</span><span class="fw6 tpr">${eu(totFatt-rides.reduce((s,r)=>s+(r.method==='Card'?rideFatturato(r):0),0))}</span></div>
   <div class="info-row" style="border-top:2px solid var(--bd);margin-top:4px;padding-top:10px"><span class="fw6">Fatturato ${mn}</span><span class="fw6 tpr" style="font-size:15px">${eu(totFatt)}</span></div>
-  <div style="margin-top:12px">
-    <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--mu);margin-bottom:4px"><span>Forfettario ceiling ${new Date().getFullYear()}</span><span class="fw6">${eu(fattYear)} / ${eu(CEIL)}</span></div>
+  ${sToY<+VAT_START.slice(0,4)?`<div style="margin-top:12px">
+    <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--mu);margin-bottom:4px"><span>Forfettario ceiling ${sToY}</span><span class="fw6">${eu(fattYear)} / ${eu(CEIL)}</span></div>
     <div style="height:10px;background:#eef2f7;border-radius:5px;overflow:hidden"><div style="height:100%;width:${ceilPct}%;background:${ceilPct>=90?'var(--err)':ceilPct>=70?'var(--warn)':'var(--ok)'}"></div></div>
-  </div>
+  </div>`:''}
   <div class="mu" style="font-size:11px;margin-top:8px">Counted by ride date. Cash and PayPal are excluded unless the settlement was marked "with invoice"; invoice classification starts 1 Aug 2026. Check the figure with your commercialista before relying on it.</div>
 </div>
 
@@ -1723,7 +1928,38 @@ function buildCTStmtHTML(){
   ${rowsHTML||'<div style="padding:16px 20px;color:var(--mu);font-size:13px">No rides in this period.</div>'}`;
 }
 
+// Wrapper (Dec 2026): adds the monthly agency-fee boxes and the "if settled by invoice" VAT line
 function buildStmtHTML(){
+  const base=_buildStmtHTMLBase();
+  if(!stmtContact||stmtContact==='CT') return base;
+  const c=DATA.contacts.find(x=>x.id===stmtContact); if(!c) return base;
+  const mode=contactVatMode(c.id);
+  let top='';
+  if(mode==='agency_fee'){
+    const months=[];
+    if(stmtFrom&&stmtTo){let y=+stmtFrom.slice(0,4),m=+stmtFrom.slice(5,7)-1;const end=(+stmtTo.slice(0,4))*12+(+stmtTo.slice(5,7)-1);
+      while(y*12+m<=end){months.push(`${y}-${String(m+1).padStart(2,'0')}`);m++;if(m>11){m=0;y++;}}}
+    top+=`<div class="card" style="background:#f0f9ff;border:1px solid #bae6fd">
+      <div class="ch"><span class="ct">Fees invoiced by ${c.name}</span></div>
+      ${months.map(ym=>{const got=DATA.rides.filter(r=>r.client_id===c.id&&(r.date||'').slice(0,7)===ym).reduce((s,r)=>s+(+r.price||0),0);const fee=contactFee(c,ym);
+        return`<div class="info-row" style="gap:10px;flex-wrap:wrap"><span><strong>${MONTHS[+ym.slice(5,7)-1]} ${ym.slice(0,4)}</strong> <span class="mu fs12">· you received ${eu(got)}${fee!==null?` · clients paid ${eu(got+fee)}`:''}</span></span>
+        <span style="display:flex;gap:6px;align-items:center">€ <input type="number" id="fee-${ym}" min="0" step="0.01" value="${fee!==null?fee:''}" placeholder="fee total" style="width:110px"> <button class="btn btn-pr btn-sm" onclick="saveFee('${c.id}','${ym}')">Save</button></span></div>`;}).join('')}
+      <div class="mu" style="font-size:11px;padding:6px 0 0">Type the total of ${c.name}'s fee invoice for each month. Clients paid = what you received + the fee; VAT in Statistics is worked out on that.</div>
+    </div>`;
+  }
+  if(mode==='settlement'&&today()>=VAT_START){
+    const S=buildStatement(stmtContact,stmtFrom,stmtTo);
+    if(Math.abs(S.net)>0.01){const amt=Math.abs(S.net),who=S.net>0?`${c.name} owes CT`:`CT owes ${c.name}`;
+      top+=`<div class="card" style="background:#fffbeb;border:1px solid #fde68a"><div class="info-row"><span><strong>Balance:</strong> ${who} ${eu(amt)}</span><span>If settled by invoice: + VAT 10% <strong>${eu(amt*VAT_RATE)}</strong> = invoice total <strong>${eu(amt*(1+VAT_RATE))}</strong></span></div></div>`;}
+  }
+  return top+base;
+}
+function saveFee(cid,ym){
+  const v=document.getElementById('fee-'+ym).value;
+  db.collection('contacts').doc(cid).update({['fees.'+ym]:v===''?firebase.firestore.FieldValue.delete():+v})
+    .then(()=>{document.getElementById('stmt-content').innerHTML=buildStmtHTML();}).catch(()=>alert('Error saving the fee.'));
+}
+function _buildStmtHTMLBase(){
   if(stmtContact==='CT') return buildCTStmtHTML();
   if(!stmtContact)return`<div class="empty"><div class="empty-t">Select a contact above</div><div class="mu fs12">All contacts are listed — choose one to see rides, payments and balance for the selected period</div></div>`;
   const contact=DATA.contacts.find(x=>x.id===stmtContact);
@@ -1984,6 +2220,10 @@ function downloadStmtExcel(){
 
   rows.push([]);
   rows.push(['','REMAINING UNPAID BALANCE','','','','','',S.net>0.01?eu(Math.abs(S.net))+' ('+contact.name+' owes CT)':S.net<-0.01?eu(Math.abs(S.net))+' (CT owes '+contact.name+')':'All settled','','','']);
+  if(Math.abs(S.net)>0.01&&contactVatMode(contact.id)==='settlement'&&today()>=VAT_START){
+    rows.push(['','If settled by invoice: VAT 10%','','','','','',+(Math.abs(S.net)*VAT_RATE).toFixed(2),'','','']);
+    rows.push(['','Invoice total','','','','','',+(Math.abs(S.net)*(1+VAT_RATE)).toFixed(2),'','','']);
+  }
 
   const ws=XLSX.utils.aoa_to_sheet(rows);
   // Column widths
@@ -2073,6 +2313,7 @@ function downloadStmtPDF(){
   <table><thead><tr><th>Date</th><th>Direction</th><th>Note</th><th>Method</th><th>Amount</th></tr></thead><tbody>${payRows}</tbody></table>`:''}
   <div class="mu" style="font-size:11px;margin-bottom:8px">Payments settled: received ${eu(S.paidByContact)} · paid out ${eu(S.paidByCT)}</div>
   <div class="final"><div class="final-lbl">Remaining unpaid balance</div><div class="final-val ${contactOwes?'tok':ctOwes?'terr':''}">${contactOwes?contact.name+' owes CT '+eu(netAmt):ctOwes?'CT owes '+contact.name+' '+eu(netAmt):'All settled ✔'}</div></div>
+  ${(netAmt>0.01&&contactVatMode(contact.id)==='settlement'&&today()>=VAT_START)?`<div style="text-align:right;font-size:12px;margin-top:6px">If settled by invoice: + VAT 10% <strong>${eu(netAmt*VAT_RATE)}</strong> = invoice total <strong>${eu(netAmt*(1+VAT_RATE))}</strong></div>`:''}
   <script>window.onload=()=>window.print();<\/script></body></html>`;
 
   const w=window.open('','_blank','width=900,height=700');
@@ -2135,6 +2376,28 @@ async function importBackup(e){
 }
 
 // ── SEARCH (no full re-render, keeps focus) ──────────
+// ── MONTHLY EXPORT (Dec 2026): one Excel file per month for the commercialista ──
+function exportMonth(){
+  if(typeof XLSX==='undefined') return alert('Export not ready — try reloading.');
+  const ym=`${fY}-${String(fM+1).padStart(2,'0')}`, r2=x=>Math.round(x*100)/100;
+  const rides=DATA.rides.filter(r=>(r.date||'').slice(0,7)===ym).sort((a,b)=>((a.date||'')+(a.pickup_time||''))>((b.date||'')+(b.pickup_time||''))?1:-1);
+  const who=r=>r.is_intermediate?cN(r.sub_supplier_id):(r.supplier_id!=='CT'?cN(r.supplier_id):(r.driver_id?auN(r.driver_id):''));
+  const rows=[['Date','Time','Client','Booked via','Passenger','From','To','Driven by','Payment','Price (€)','Deposit (€)','Deposit method','Cash received (€)','Cash discount (€)','Supplier part (€)','Commission (€)','You earned (€)','VAT inside (€)','VAT on top (€)','Notes']];
+  rides.forEach(r=>{const v=rideVatParts(r);rows.push([r.date,r.pickup_time||'',cN(r.client_id),r.channel||'',r.passenger||'',r.da||'',r.a||'',who(r),r.method||'',+r.price||0,rideDeposit(r)||'',rideDeposit(r)?rideDepositMethod(r):'',rideCashReceived(r)??'',rideCashDiscount(r)||'',r.is_intermediate?(+r.sub_price||0):'',r.is_intermediate?(+r.sub_commission||0):(+r.commission||''),r2(rideEarned(r)),v.inc?r2(v.inc):'',v.top?r2(v.top):'',r.note||'']);});
+  const tot=k=>r2(rides.reduce((s,r)=>s+k(r),0));
+  rows.push([]);rows.push(['TOTAL','','','','','','','','',tot(r=>+r.price||0),'','','',tot(rideCashDiscount),'','',tot(rideEarned),tot(r=>rideVatParts(r).inc),tot(r=>rideVatParts(r).top)]);
+  const wb=XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet(rows),'Rides');
+  const pays=DATA.payments.filter(p=>(p.date||'').slice(0,7)===ym);
+  const prow=[['Date','Contact','Direction','Settled','Amount (€)','VAT 10% (€)','Invoice total (€)','Note']];
+  pays.forEach(p=>{const v=Math.abs(settlementVat(p));prow.push([p.date,cN(p.contact_id),p.direction==='contact_to_ct'?cN(p.contact_id)+' paid CT':'CT paid '+cN(p.contact_id),p.settle_method==='invoice'?'Invoice':'Cash',+p.amount||0,v?r2(v):'',v?r2((+p.amount||0)+v):'',p.note||'']);});
+  XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet(prow),'Settlements');
+  const frow=[['Agency','You received (€)','Fee invoiced (€)','Clients paid (€)','VAT inside (€)']];
+  DATA.contacts.filter(c=>contactVatMode(c.id)==='agency_fee').forEach(c=>{const got=rides.filter(r=>r.client_id===c.id).reduce((s,r)=>s+(+r.price||0),0);if(!got)return;const fee=contactFee(c,ym);frow.push([c.name,r2(got),fee===null?'not entered':fee,fee===null?'':r2(got+fee),fee===null?'':r2(vatIn(got+fee))]);});
+  XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet(frow),'Agency fees');
+  XLSX.writeFile(wb,`NCC_${ym}.xlsx`);
+}
+
 function updateRidesSearch(val){
   ridesSearch=val;
   // Only re-render the content div, then restore cursor position
