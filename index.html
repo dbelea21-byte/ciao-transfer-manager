@@ -1101,7 +1101,7 @@ function editRideOnDate(ds){
 
 // ── ADD / EDIT RIDE ────────────────────────────────
 function editRide(id){
-  const r=DATA.rides.find(x=>x.id===id)||{date:today(),client_id:'CT',supplier_id:'CT',method:'Cash',commission:0,is_intermediate:false};
+  const r=DATA.rides.find(x=>x.id===id)||{date:today(),client_id:'CT',supplier_id:'CT',method:'',commission:0,is_intermediate:false};
   const sortedClients=[...DATA.contacts.filter(c=>c.is_client)].sort((a,b)=>a.name.localeCompare(b.name));
   const sortedSuppliers=[...DATA.contacts.filter(c=>c.is_supplier)].sort((a,b)=>a.name.localeCompare(b.name));
   const cOpts=`<option value="CT"${r.client_id==='CT'?' selected':''}>Ciao Transfer (direct)</option>`
@@ -1113,7 +1113,9 @@ function editRide(id){
   const defDrv=id?r.driver_id:((DATA.drivers.find(a=>/daniel/i.test(a.name||''))||DATA.drivers[0]||{}).id);
   const dOpts=DATA.drivers.map(a=>`<option value="${a.id}"${defDrv===a.id?' selected':''}>${a.name}</option>`).join('');
   _linkLast=null;
+  _balEdited=(r.cash_received!==undefined&&r.cash_received!==null);
   const isI=r.is_intermediate||false;
+  const _dep0=+r.deposit||0, _bal0=_balEdited?r.cash_received:(r.price?Math.round((+r.price-_dep0)*100)/100:'');
   showM(`<div class="mh">${id?'Edit':'Add'} ride</div>
 
 <label class="chk" style="margin-bottom:12px;padding:10px;background:#fff7ed;border-radius:8px;border:1px solid #fed7aa">
@@ -1138,12 +1140,31 @@ function editRide(id){
   <div class="fgroup"><label class="fl">Date *</label><input type="date" id="f-date" value="${r.date||today()}" oninput="updSummary()"></div>
   <div class="fgroup"><label class="fl">Pickup time</label><input type="time" id="f-time" value="${r.pickup_time||''}"></div>
   <div class="fgroup"><label class="fl">Price — full price (€) *</label><input type="number" id="f-price" min="0" step="0.01" value="${r.price||''}" placeholder="0.00" oninput="linkSub('price')"></div>
-  <div class="fgroup"><label class="fl">Payment method (from client)</label><select id="f-method" onchange="updSummary()">${methList(r.method).map(m=>`<option${r.method===m?' selected':''}>${m}</option>`).join('')}</select></div>
-  <div class="fgroup" id="cash-grp" style="display:none">
-    <label class="fl">Cash received from client (€)</label>
-    <input type="number" id="f-cash" min="0" step="0.01" value="${r.cash_received??''}" placeholder="full balance" oninput="updSummary()">
-    <span class="mu fs11" style="margin-top:2px">What the client handed over in cash. The cash discount is worked out by itself. Leave empty if they paid the full balance.</span>
+</div>
+
+<div style="background:#f0f9ff;border:1px solid #bae6fd;border-radius:8px;padding:11px;margin:11px 0">
+  <div class="fg">
+    <div class="fgroup">
+      <label class="fl">Deposit (€)</label>
+      <input type="number" id="f-dep" min="0" step="0.01" value="${_dep0||''}" placeholder="no deposit" oninput="linkSub('price')">
+    </div>
+    <div class="fgroup">
+      <label class="fl">Deposit paid by</label>
+      <select id="f-dep-method" onchange="updSummary()"><option value="">— choose —</option>${methList(_dep0>0?(r.deposit_method||'Card'):'',['Voucher (settle later)']).map(m=>`<option${(_dep0>0&&(r.deposit_method||'Card')===m)?' selected':''}>${m}</option>`).join('')}</select>
+    </div>
+    <div class="fgroup">
+      <label class="fl">Balance (€)</label>
+      <input type="number" id="f-bal" min="0" step="0.01" value="${_bal0}" placeholder="0.00" oninput="_balEdited=true;updSummary()">
+    </div>
+    <div class="fgroup">
+      <label class="fl">Balance paid by *</label>
+      <select id="f-method" onchange="balAuto();updSummary()"><option value="">— choose —</option>${methList(r.method||'').map(m=>`<option${r.method===m?' selected':''}>${m}</option>`).join('')}</select>
+    </div>
+    <div class="fgroup" style="grid-column:1/-1"><span class="mu fs11" id="bal-hint">Leave the deposit empty if none was paid. The balance fills in by itself (price − deposit). On rides we drive paid in cash, type what the client really handed over: the cash discount is worked out by itself.</span></div>
   </div>
+</div>
+
+<div class="fg">
   <div class="fgroup" id="comm-grp">
     <label class="fl">Commission to client (€)</label>
     <input type="number" id="f-comm" min="0" step="0.01" value="${r.commission||0}" placeholder="0.00" oninput="updSummary()">
@@ -1153,23 +1174,6 @@ function editRide(id){
     <label class="fl">Price paid to collaborator (€)</label>
     <input type="number" id="f-outsourced-cost" min="0" step="0.01" value="${r.outsourced_cost||''}" placeholder="0.00" oninput="updSummary()">
     <span class="mu fs11" style="margin-top:2px">What CT pays the driver — your net = price − this</span>
-  </div>
-</div>
-
-<div style="background:#f0f9ff;border:1px solid #bae6fd;border-radius:8px;padding:11px;margin:11px 0">
-  <label class="chk"><input type="checkbox" id="f-hasdep" ${(+r.deposit>0)?'checked':''} onchange="linkSub('price')"> <strong>Deposit received</strong> — part of the price already paid to CT in advance</label>
-  <div class="fg" id="dep-row" style="display:${(+r.deposit>0)?'grid':'none'};margin-top:9px">
-    <div class="fgroup">
-      <label class="fl">Deposit amount (€)</label>
-      <input type="number" id="f-dep" min="0" step="0.01" value="${r.deposit||''}" placeholder="0.00" oninput="linkSub('price')">
-    </div>
-    <div class="fgroup">
-      <label class="fl">Deposit payment method</label>
-      <select id="f-dep-method" onchange="updSummary()">${methList(r.deposit_method||'Card',['Voucher (settle later)']).map(m=>`<option${(r.deposit_method||'Card')===m?' selected':''}>${m}</option>`).join('')}</select>
-    </div>
-    <div class="fgroup" style="grid-column:1/-1">
-      <span class="mu fs11">Price received stays the FULL price. The deposit is always CT money; the balance is what is collected at the ride, by CT or by the partner.</span>
-    </div>
   </div>
 </div>
 
@@ -1239,12 +1243,23 @@ function editRide(id){
 // ── LINKED FIELDS (Dec 2026): supplier's part <-> commission ──
 // Only reacts to what the user types, never on opening a ride, so old rides keep their numbers.
 let _linkLast=null;
+// Balance (Dec 2026): fills in as price − deposit. Only typed by hand on rides we drive paid in cash
+// (that is the cash received; less than the balance = cash discount).
+let _balEdited=false;
+function balEditable(){const isI=document.getElementById('f-inter')?.checked||false;return !isI&&g('f-supplier')==='CT'&&g('f-method')==='Cash';}
+function balAuto(){
+  const el=document.getElementById('f-bal'); if(!el)return;
+  const ed=balEditable();
+  if(!ed)_balEdited=false;
+  el.readOnly=!ed; el.style.background=ed?'':'#f3f4f6';
+  if(!_balEdited){const p=parseFloat(g('f-price'))||0,d=parseFloat(g('f-dep'))||0;el.value=p?Math.round(Math.max(p-d,0)*100)/100:'';}
+}
 function linkSub(src){
   const isI=document.getElementById('f-inter')?.checked||false;
   const subV=g('f-sub-method')==='Voucher (settle later)';
   if(isI&&!subV){
     const price=parseFloat(g('f-price'))||0;
-    const dep=document.getElementById('f-hasdep')?.checked?(parseFloat(g('f-dep'))||0):0;
+    const dep=parseFloat(g('f-dep'))||0;
     const bal=price-dep, r2=x=>Math.round(x*100)/100;
     if(src==='price') src=_linkLast;
     if(src==='comm'){_linkLast='comm';const c=parseFloat(g('f-sub-comm'));if(!isNaN(c)&&price>0)document.getElementById('f-sub-price').value=r2(Math.max(bal-c,0));}
@@ -1263,9 +1278,9 @@ function updSummary(){
   const subPrice=parseFloat(g('f-sub-price'))||0;
   const subMethod=g('f-sub-method');
   const subComm=parseFloat(g('f-sub-comm'))||0;
-  const hasDep=document.getElementById('f-hasdep')?.checked||false;
-  const dep=hasDep?(parseFloat(g('f-dep'))||0):0;
-  const depMethod=g('f-dep-method')||'Card';
+  balAuto();
+  const dep=parseFloat(g('f-dep'))||0;
+  const depMethod=g('f-dep-method')||'—';
   const isSubV=subMethod==='Voucher (settle later)';
   const ssid=g('f-ss');
   const el=document.getElementById('ride-sum');
@@ -1273,8 +1288,6 @@ function updSummary(){
   const interSec=document.getElementById('inter-section');
   const sSec=document.getElementById('f-supplier-grp');
   const subCg=document.getElementById('sub-comm-grp');
-  const depRow=document.getElementById('dep-row');
-  if(depRow)depRow.style.display=hasDep?'grid':'none';
   const srcRow=document.getElementById('src-row');
   if(srcRow)srcRow.style.display=cid==='CT'?'grid':'none';
   if(cg)cg.style.display=isV?'none':'flex';
@@ -1286,11 +1299,9 @@ function updSummary(){
   if(outCostGrp)outCostGrp.style.display=(!isI&&sid!=='CT')?'flex':'none';
   // Cash received: only on rides we drive, paid in cash
   const weDrive=!isI&&sid==='CT';
-  const cashGrp=document.getElementById('cash-grp');
-  if(cashGrp)cashGrp.style.display=(weDrive&&method==='Cash')?'flex':'none';
   const lh=document.getElementById('link-hint');
   if(lh)lh.style.display=isSubV?'none':'block';
-  const cashRaw=g('f-cash');
+  const cashRaw=(weDrive&&method==='Cash'&&_balEdited)?g('f-bal'):'';
   const cashRec=(weDrive&&method==='Cash'&&cashRaw!=='')?parseFloat(cashRaw):NaN;
   const cashDisc=isNaN(cashRec)?0:Math.max(0,price-dep-cashRec);
   if(!el)return;
@@ -1307,14 +1318,14 @@ function updSummary(){
   rows+=`<div class="sr"><span>Price received from client</span><span class="fw6">${eu(price)}</span></div>`;
   if(dep>0){
     rows+=`<div class="sr"><span>Deposit already received by CT</span><span class="tok fw6">${eu(dep)} · ${depMethod}</span></div>`;
-    rows+=`<div class="sr"><span>Balance collected at the ride</span><span class="fw6">${eu(price-dep)}</span></div>`;
+    rows+=`<div class="sr"><span>Balance due at the ride</span><span class="fw6">${eu(price-dep)}</span></div>`;
   }
   if(weDrive&&!isV){
     const atRide=isNaN(cashRec)?price-dep:cashRec;
     const parts=(dep>0?`${eu(dep)} ${depMethod} + `:'')+`${eu(atRide)} ${method}`;
     rows+=`<div class="sr"><span>Paid by the client</span><span class="fw6">${parts} = ${eu(dep+atRide)}</span></div>`;
     if(cashDisc>0)rows+=`<div class="sr"><span>Cash discount</span><span class="twarn fw6">− ${eu(cashDisc)}</span></div>`;
-    if(!isNaN(cashRec)&&cashRec>price-dep+0.005)rows+=`<div class="sr" style="background:#fff7ed;border-radius:6px;padding:6px 8px"><span class="twarn fs12">⚠ Cash received is more than the balance (${eu(price-dep)}). Check the price or the deposit.</span><span></span></div>`;
+    if(!isNaN(cashRec)&&cashRec>price-dep+0.005)rows+=`<div class="sr" style="background:#fff7ed;border-radius:6px;padding:6px 8px"><span class="twarn fs12">⚠ The balance is more than price − deposit (${eu(price-dep)}). Check the price or the deposit.</span><span></span></div>`;
   }
   if(!isV&&comm>0)rows+=`<div class="sr"><span>Commission owed to ${cn}</span><span class="twarn fw6">− ${eu(comm)}</span></div>`;
   if(isV)rows+=`<div class="sr"><span>Client payment</span><span class="badge b-a">Voucher — bank transfer</span></div>`;
@@ -1400,12 +1411,21 @@ function saveRide(id){
   if(!isI&&!supplier_id)return alert('Supplier is required.');
   if(!isI&&supplier_id==='CT'&&!g('f-drv'))return alert('Please choose the driver.');
   if(!id&&client_id==='CT'&&(!g('f-source')||!g('f-channel')))return alert('Please fill in "How did the client find us?" and "Booked via" (choose Unknown / Other if you don\'t know).');
-  const weDrive=!isI&&supplier_id==='CT', methodV=document.getElementById('f-method').value;
+  const weDrive=!isI&&supplier_id==='CT';
+  const depV=+(g('f-dep'))||0, depM=g('f-dep-method'), due=Math.round((+price-depV)*100)/100;
+  if(depV>0&&!depM)return alert('Please choose how the deposit was paid.');
+  if(depV>+price)return alert('The deposit is more than the price.');
+  let methodV=g('f-method');
+  if(due>0.005&&!methodV)return alert('Please choose how the balance was paid.');
+  if(!methodV)methodV=depM||'Card';            // fully paid with the deposit
+  const balV=parseFloat(g('f-bal'));
+  const cashRecV=(weDrive&&methodV==='Cash'&&_balEdited&&!isNaN(balV))?balV:null;
+  if(cashRecV!==null&&cashRecV>due+0.005)return alert('The balance ('+eu(cashRecV)+') is more than price − deposit ('+eu(due)+'). Check the price or the deposit.');
   const obj={date, price:+price, client_id,
     supplier_id:isI?'CT':supplier_id,
     is_intermediate:isI,
     pickup_time:g('f-time')||null,
-    method:document.getElementById('f-method').value,
+    method:methodV,
     commission:+(document.getElementById('f-comm')?.value)||0,
     outsourced_cost:(!isI&&supplier_id!=='CT')?(+(document.getElementById('f-outsourced-cost')?.value)||0):null,
     sub_supplier_id:isI?(g('f-ss')||null):null,
@@ -1414,11 +1434,11 @@ function saveRide(id){
     sub_commission:isI?(+(document.getElementById('f-sub-comm')?.value)||0):null,
     da:g('f-da'), a:g('f-a'),
     vehicle:(DATA.rides.find(x=>x.id===id)?.vehicle)||'Business Minivan (up to 7 pax)',
-    cash_received:(weDrive&&methodV==='Cash'&&g('f-cash')!=='')?+g('f-cash'):null,
+    cash_received:(cashRecV!==null&&cashRecV<due-0.005)?cashRecV:null,
     driver_id:document.getElementById('f-drv').value||null,
     passenger:g('f-pax'), note:g('f-note'),
-    deposit:(document.getElementById('f-hasdep')?.checked?(+(document.getElementById('f-dep')?.value)||0):0),
-    deposit_method:(document.getElementById('f-hasdep')?.checked?(document.getElementById('f-dep-method')?.value||'Card'):null),
+    deposit:depV,
+    deposit_method:depV>0?depM:null,
     source:client_id==='CT'?(document.getElementById('f-source')?.value||null):null,
     channel:client_id==='CT'?(document.getElementById('f-channel')?.value||null):null,
     is_deposit:document.getElementById('f-deposit')?.checked||false,
